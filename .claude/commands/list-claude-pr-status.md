@@ -2,28 +2,28 @@
 description: List Claude-authored PRs that haven't failed (ready or still running) with their actual check state
 ---
 
-List open PRs authored by Claude (branches starting with `claude/`) that have **not** had any check fail. Show each PR's actual state (READY when all checks finished green, RUNNING when sweeps are still queued/in-progress) along with a per-status check breakdown, rendered as a markdown table.
+List open PRs authored by Claude (branches starting with `klaud/`, `klaud-cold/`, or the legacy `klaude/`) that have **not** had any check fail. Show each PR's actual state (READY when all checks finished green, RUNNING when sweeps are still queued/in-progress) along with a per-status check breakdown, rendered as a markdown table.
 
-## Step 1 — list candidate `claude/*` PRs
+## Step 1 — list candidate Klaud PRs
 
 `gh pr list --json statusCheckRollup` truncates each PR's rollup, so it can't be trusted for the per-check filter. Use it only to get the candidate numbers, then re-query each PR individually.
 
 ```bash
 gh pr list --repo SemiAnalysisAI/InferenceX --state open --limit 200 \
   --json number,title,headRefName \
-  --jq '.[] | select(.headRefName | startswith("claude/")) | "\(.number)\t\(.title)"' \
+  --jq '.[] | select(.headRefName | test("^(klaud|klaud-cold|klaude)/")) | "\(.number)\t\(.title)"' \
   > /tmp/claude_pr_candidates.tsv
 ```
 
 ## Step 2 — per-PR state classification
 
-For each candidate, fetch the full rollup with `gh pr view`. Compute each check's effective state as `if (.conclusion // "") != "" then .conclusion else .status end` — `gh` returns `conclusion: ""` for in-flight checks, so jq's `//` does not fall through to `.status`.
+For each candidate, fetch the full rollup with `gh pr view`. Compute each check's effective state as `if (.conclusion // "") != "" then .conclusion else .status end`. `gh` returns `conclusion: ""` for in-flight checks, so jq's `//` does not fall through to `.status`.
 
 Classify the PR as:
-- **FAILED** — any check is `FAILURE`, `CANCELLED`, or `TIMED_OUT`. Skip these.
-- **RUNNING** — no failed checks, but at least one check is `QUEUED`, `IN_PROGRESS`, or `PENDING`.
-- **READY** — no failed checks, no pending checks, and at least one `Run Sweep` check is `SUCCESS` (sweep actually ran — not all skipped).
-- **NO_SWEEP** — no failed, no pending, but the sweep never produced a `SUCCESS` (all skipped or never ran). Skip these.
+- **FAILED.** Any check is `FAILURE`, `CANCELLED`, or `TIMED_OUT`. Skip these.
+- **RUNNING.** No checks have failed, but at least one check is `QUEUED`, `IN_PROGRESS`, or `PENDING`.
+- **READY.** No checks have failed or remain pending, and at least one `Run Sweep` check is `SUCCESS` (the sweep actually ran rather than skipping every check).
+- **NO_SWEEP.** No checks have failed or remain pending, but the sweep never produced a `SUCCESS` (all skipped or never ran). Skip these.
 
 ```bash
 : > /tmp/claude_pr_status.tsv
@@ -64,6 +64,6 @@ Print the result directly as a markdown table. READY rows first, then RUNNING. E
                 {printf "| [#%s](https://github.com/SemiAnalysisAI/InferenceX/pull/%s) | %s | `%s` | %s |\n", $1, $1, $2, $3, $4}'
 ```
 
-If `/tmp/claude_pr_status.tsv` is empty, print: `_No claude/* PRs are currently READY or RUNNING — all open Claude PRs have failures or no sweep results._`
+If `/tmp/claude_pr_status.tsv` is empty, print: `_No Klaud PRs are currently READY or RUNNING — all open Claude PRs have failures or no sweep results._`
 
-Output the resulting markdown table to the user verbatim. This command is informational only — do **not** auto-merge.
+Output the resulting markdown table to the user verbatim. This command is informational only. Do **not** auto-merge.

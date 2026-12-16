@@ -4,7 +4,7 @@ run-name: Report staged run ${{ github.event.client_payload.run-id }} to PR #${{
 
 on:
   repository_dispatch:
-    types: [stage-results-completed]
+    types: [stage-results-started, stage-results-completed]
 
 permissions: {}
 
@@ -17,79 +17,55 @@ jobs:
     name: Comment on source pull request
     runs-on: ubuntu-latest
     permissions:
+      contents: read # Read trusted callback implementation
       pull-requests: write # Post the staging result as github-actions
     steps:
-      - name: Validate callback and comment
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Checkout trusted callback code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          github-token: ${{ github.token }}
-          script: |
-            const payload = context.payload.client_payload;
-            const runId = String(payload['run-id'] ?? '');
-            const runDate = String(payload['run-date'] ?? '');
-            const pullNumber = String(payload['pr-number'] ?? '');
-            const requestedBy = String(payload['requested-by'] ?? '');
-            const appRunId = String(payload['app-run-id'] ?? '');
-            const commentId = String(payload['comment-id'] ?? '');
-            const succeeded = String(payload['stage-succeeded'] ?? '');
-
-            if (payload['source-repository'] !== 'SemiAnalysisAI/InferenceX-app') {
-              core.setFailed('Unsupported staging callback source');
-              return;
-            }
-            if (!/^\d+$/u.test(runId) || !/^\d+$/u.test(pullNumber) || !/^\d+$/u.test(appRunId)) {
-              core.setFailed('Callback run and PR identifiers must be numeric');
-              return;
-            }
-            if (commentId && !/^\d+$/u.test(commentId)) {
-              core.setFailed('Callback comment identifier must be numeric');
-              return;
-            }
-            if (!/^\d{4}-\d{2}-\d{2}$/u.test(runDate)) {
-              core.setFailed('Callback run date must use YYYY-MM-DD');
-              return;
-            }
-            if (!/^[A-Za-z0-9-]+$/u.test(requestedBy)) {
-              core.setFailed('Callback requester is not a valid GitHub login');
-              return;
-            }
-            if (!['true', 'false'].includes(succeeded)) {
-              core.setFailed('Callback stage-succeeded value must be true or false');
-              return;
-            }
-
-            const appRunUrl = `${context.serverUrl}/SemiAnalysisAI/InferenceX-app/actions/runs/${appRunId}`;
-            const stagingSite = 'https://inferencemax-app-git-staging-semianalysisai.vercel.app';
-            const entry = encodeURIComponent(`${runDate}~r${runId}`);
-            const chartUrl = `${stagingSite}/inference?i_dates=${entry}`;
-            const body = succeeded === 'true'
-              ? [
-                  `@${requestedBy} staged run ${runId}: ${chartUrl}`,
-                  '',
-                  `This run remains available across future \`/stage-results\` requests. Staging the same run ID again updates its staged data. [Staging workflow](${appRunUrl})`,
-                  '',
-                  `@${requestedBy} 已将运行 ${runId} 发布到预发布环境：${chartUrl}`,
-                  '',
-                  `后续的 \`/stage-results\` 请求不会移除此运行；再次发布相同的运行 ID 会更新其预发布数据。[预发布工作流](${appRunUrl})`,
-                ].join('\n')
-              : [
-                  `@${requestedBy} staging run ${runId} failed. [Inspect the staging workflow](${appRunUrl}).`,
-                  '',
-                  `@${requestedBy} 预发布运行 ${runId} 失败。[查看预发布工作流](${appRunUrl})。`,
-                ].join('\n');
-
-            if (commentId) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: Number(commentId),
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: Number(pullNumber),
-                body,
-              });
-            }
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate callback and comment
+        id: comment
+        working-directory: inferencex-e2e
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_REPO: ${{ vars.APP_REPO || 'SemiAnalysisAI/InferenceX-app' }}
+          STAGING_APP_URL: ${{ vars.STAGING_APP_URL }}
+        run: python3 -m infx.workflows.stage_results_callback
+      # The step above has validated every payload field sent here.
+      - name: Request Computer verification of the staged run
+        if: >-
+          vars.COMPUTER_VERIFY_WEBHOOK_URL != '' &&
+          github.event.action == 'stage-results-completed' &&
+          github.event.client_payload.stage-succeeded == 'true'
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ vars.COMPUTER_VERIFY_WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.PERPLEXITY_COMPUTER_VERIFY_WEBHOOK_TOKEN }} # zizmor: ignore[secrets-outside-env]
+          STAGING_APP_URL: ${{ vars.STAGING_APP_URL }}
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ steps.comment.outputs.comment-id }}
+        run: |
+          jq -c --arg repo "$GITHUB_REPOSITORY" --arg server "$GITHUB_SERVER_URL" --arg staging "$STAGING_APP_URL" '
+            .client_payload as $p | {
+              repository: $repo,
+              pr_number: $p["pr-number"],
+              pr_url: "\($server)/\($repo)/pull/\($p["pr-number"])",
+              run_id: $p["run-id"],
+              run_url: "\($server)/\($repo)/actions/runs/\($p["run-id"])",
+              run_date: $p["run-date"],
+              requested_by: $p["requested-by"],
+              staging_site: $staging,
+              chart_links: ($p["chart-links"] // [])
+            }' "$GITHUB_EVENT_PATH" |
+            curl -fsS --max-time 30 --retry 3 -X POST "$WEBHOOK_URL" \
+              -H "X-Pplx-Automation-Webhook-Token: $WEBHOOK_TOKEN" \
+              -H "x-pplx-webhook-delivery-id: $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              -H 'Content-Type: application/json' \
+              --data-binary @-
+          # The webhook returns no session link, so the staged comment only says the check is running.
+          comment="repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID"
+          gh api "$comment" --jq .body > "$RUNNER_TEMP/staged-comment.md"
+          printf '\n\n%s\n' 'A separate automated verification of the staged data is running. It posts its result as a new comment on this pull request, usually within 15 minutes.' >> "$RUNNER_TEMP/staged-comment.md"
+          gh api --method PATCH "$comment" -F "body=@$RUNNER_TEMP/staged-comment.md" --silent
